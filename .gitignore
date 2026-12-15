@@ -1,0 +1,6 @@
+.DS_Store
+*.pyc
+__pycache__/
+.~lock.*
+sign-document/resources/signature-*.png
+sign-document/resources/signature-*.jpg
