@@ -19,6 +19,7 @@ Usage:
   uv run convert_to_ai_files.py sync <project_dir> [--prune]
   python convert_to_ai_files.py enroll-class <project_dir>
   python convert_to_ai_files.py discover-classes <course_root>
+  uv run convert_to_ai_files.py sync-classes <course_root> [--prune]
 """
 
 from __future__ import annotations
@@ -724,7 +725,11 @@ def write_atomic(path: Path, text: str) -> None:
             temporary_path.unlink(missing_ok=True)
 
 
-def update_index(index: Path, entries: dict[str, str]) -> None:
+def update_index(
+    index: Path,
+    entries: dict[str, str],
+    moved_paths: dict[str, str] | None = None,
+) -> None:
     previous = index.read_text(encoding="utf-8") if index.exists() else FILES_MD_TEMPLATE
     preamble = []
     descriptions = {}
@@ -734,12 +739,16 @@ def update_index(index: Path, entries: dict[str, str]) -> None:
             descriptions[unquote(match[1])] = match[2]
         elif not line.startswith("<!-- One line per file:"):
             preamble.append(line)
+    moved_paths = moved_paths or {}
     index_lines = []
     for relative_path, description in sorted(entries.items()):
         label = Path(relative_path).relative_to("AI Files").as_posix()
         label = label.replace("\\", "\\\\").replace("[", r"\[").replace("]", r"\]")
+        preserved = descriptions.get(relative_path)
+        if preserved is None and relative_path in moved_paths:
+            preserved = descriptions.get(moved_paths[relative_path])
         index_lines.append(
-            f"- [{label}]({quote(relative_path)}) — {descriptions.get(relative_path, description)}"
+            f"- [{label}]({quote(relative_path)}) — {preserved if preserved is not None else description}"
         )
     content = "\n".join(preamble).rstrip()
     if index_lines:
@@ -875,12 +884,47 @@ def publish_copy(src: Path, output: Path, ai_files: Path, previous_images: list[
         return result
 
 
-def sync_folder(project_dir: Path, prune: bool) -> dict[str, Any]:
+ROOT_CONTROL_FILES = {"AGENTS.md", "files.md", "manifest.json", CLASS_MARKER}
+
+
+def resolve_sync_layout(project_dir: Path) -> tuple[str, Path]:
     originals = project_dir / "Originals"
     ai_files = project_dir / "AI Files"
     if originals.is_symlink() or ai_files.is_symlink():
         raise ValueError("Originals and AI Files must be separate directories, not symlinks.")
-    originals.mkdir(parents=True, exist_ok=True)
+    if originals.exists():
+        if not originals.is_dir():
+            raise ValueError("Originals must be a directory when present.")
+        return "managed", originals
+    marker = project_dir / CLASS_MARKER
+    if marker.is_file() and not marker.is_symlink():
+        try:
+            data = json.loads(marker.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as error:
+            raise ValueError(f"Invalid {CLASS_MARKER}: {error}") from error
+        if data.get("layout") == "root-sources":
+            return "root-sources", project_dir
+    if ai_files.is_dir():
+        return "root-sources", project_dir
+    return "managed", originals
+
+
+def remove_empty_parents(directory: Path, stop_at: Path) -> None:
+    current = directory
+    while current != stop_at and current.is_relative_to(stop_at):
+        if current.is_symlink() or not current.is_dir():
+            break
+        if any(current.iterdir()):
+            break
+        current.rmdir()
+        current = current.parent
+
+
+def sync_folder(project_dir: Path, prune: bool) -> dict[str, Any]:
+    layout, source_root = resolve_sync_layout(project_dir)
+    ai_files = project_dir / "AI Files"
+    if layout == "managed":
+        source_root.mkdir(parents=True, exist_ok=True)
     ai_files.mkdir(parents=True, exist_ok=True)
 
     state_path = ai_files / ".sync-state.json"
@@ -889,21 +933,44 @@ def sync_folder(project_dir: Path, prune: bool) -> dict[str, Any]:
         state = json.loads(state_path.read_text(encoding="utf-8"))
 
     summary: dict[str, Any] = {
-        key: [] for key in ("created", "updated", "unchanged", "orphaned", "skipped", "errors", "warnings")
+        "layout": layout,
+        **{
+            key: []
+            for key in ("created", "updated", "moved", "unchanged", "orphaned", "skipped", "errors", "warnings")
+        },
     }
     candidates: dict[str, Path] = {}
-    for src in sorted(originals.rglob("*")):
-        if src.is_symlink() or not src.is_file() or src.name.startswith((".", "~$")):
+    for src in sorted(source_root.rglob("*")):
+        if src.is_symlink() or not src.is_file():
             continue
-        rel = src.relative_to(originals).as_posix()
+        rel_path = src.relative_to(source_root)
+        parts = rel_path.parts
+        if any(part.startswith(".") for part in parts) or src.name.startswith("~$"):
+            continue
+        if layout == "root-sources":
+            if parts[0] == "AI Files":
+                continue
+            if len(parts) == 1 and parts[0] in ROOT_CONTROL_FILES:
+                continue
+        rel = rel_path.as_posix()
         if src.suffix.lower() not in COPY_TYPES:
             summary["skipped"].append({"file": rel, "reason": f"unsupported extension {src.suffix}"})
             continue
         candidates[rel] = src
 
+    orphaned_keys = sorted(state.keys() - candidates.keys())
+    orphaned_by_hash: dict[str, list[tuple[str, str]]] = {}
+    for old_rel in orphaned_keys:
+        old_entry = state[old_rel]
+        old_hash = old_entry.get("sha256")
+        old_output = old_entry.get("output")
+        if old_hash and old_output:
+            orphaned_by_hash.setdefault(old_hash, []).append((old_rel, old_output))
+
     outputs = {rel: output_for(Path(rel)) for rel in candidates}
     counts = Counter(portable_path_key(output) for output in outputs.values())
     index_entries: dict[str, str] = {}
+    moved_paths: dict[str, str] = {}
     for rel, src in candidates.items():
         relative_output = outputs[rel]
         output = ai_files / relative_output
@@ -939,6 +1006,17 @@ def sync_folder(project_dir: Path, prune: bool) -> dict[str, Any]:
                     "warnings": warnings,
                 }
                 summary[bucket].append(result)
+                if bucket == "created":
+                    matches = orphaned_by_hash.get(file_hash, [])
+                    if len(matches) == 1:
+                        old_rel, old_output = matches[0]
+                        moved_paths[index_path] = old_output
+                        summary["moved"].append({
+                            "from": old_rel,
+                            "to": rel,
+                            "old_ai_copy": old_output,
+                            "new_ai_copy": index_path,
+                        })
         except Exception as error:
             summary["errors"].append({"file": rel, "error": str(error)})
             continue
@@ -946,7 +1024,7 @@ def sync_folder(project_dir: Path, prune: bool) -> dict[str, Any]:
         if warnings:
             summary["warnings"].append({"file": rel, "details": warnings})
 
-    for rel in sorted(state.keys() - candidates.keys()):
+    for rel in orphaned_keys:
         previous = state[rel]
         relative_source = Path(rel)
         if relative_source.is_absolute() or ".." in relative_source.parts:
@@ -963,11 +1041,37 @@ def sync_folder(project_dir: Path, prune: bool) -> dict[str, Any]:
                 output.unlink(missing_ok=True)
                 if previous.get("images"):
                     remove_managed_images(output, previous["images"], set())
+                remove_empty_parents(output.parent, ai_files)
             del state[rel]
 
     write_atomic(state_path, json.dumps(state, indent=2) + "\n")
-    update_index(project_dir / "files.md", index_entries)
+    update_index(project_dir / "files.md", index_entries, moved_paths=moved_paths)
     return summary
+
+
+def sync_classes(course_root: Path, prune: bool) -> dict[str, Any]:
+    discovered = discover_classes(course_root)
+    synced: list[dict[str, Any]] = []
+    errors: list[dict[str, Any]] = list(discovered["errors"])
+    for project in discovered["projects"]:
+        project_dir = Path(project["project_dir"])
+        try:
+            summary = sync_folder(project_dir, prune)
+        except Exception as error:
+            errors.append({"project_dir": str(project_dir), "error": str(error)})
+            continue
+        synced.append({
+            "project_dir": str(project_dir),
+            "layout": project["layout"],
+            "summary": summary,
+        })
+        if summary["errors"]:
+            errors.append({"project_dir": str(project_dir), "errors": summary["errors"]})
+    return {
+        "course_root": str(course_root),
+        "synced": synced,
+        "errors": errors,
+    }
 
 
 def main() -> int:
@@ -983,7 +1087,7 @@ def main() -> int:
     p_init.add_argument("--name", default="Project Workspace", help="Short folder purpose for AGENTS.md.")
     p_init.add_argument("--force", action="store_true", help="Overwrite existing AGENTS.md and files.md.")
 
-    p_sync = sub.add_parser("sync", help="Incrementally sync Originals/ -> AI Files/.")
+    p_sync = sub.add_parser("sync", help="Incrementally sync Originals/ or root-sources -> AI Files/.")
     p_sync.add_argument("project_dir", type=Path, help="Target project folder.")
     p_sync.add_argument("--prune", action="store_true", help="Delete orphaned AI copies whose originals were removed.")
 
@@ -991,6 +1095,10 @@ def main() -> int:
     p_enroll.add_argument("project_dir", type=Path, help="Class project with AGENTS.md, files.md, and AI Files/.")
     p_discover = sub.add_parser("discover-classes", help="List enrolled class projects under a course root.")
     p_discover.add_argument("course_root", type=Path, help="Root containing class projects and alphabetic folders.")
+
+    p_sync_classes = sub.add_parser("sync-classes", help="Discover and sync all enrolled class projects under a course root.")
+    p_sync_classes.add_argument("course_root", type=Path, help="Root containing class projects and alphabetic folders.")
+    p_sync_classes.add_argument("--prune", action="store_true", help="Delete orphaned AI copies whose originals were removed.")
 
     args = parser.parse_args()
 
@@ -1017,6 +1125,15 @@ def main() -> int:
 
     if args.cmd == "sync":
         result = sync_folder(args.project_dir.resolve(), args.prune)
+        print(json.dumps(result, indent=2))
+        return int(bool(result["errors"]))
+
+    if args.cmd == "sync-classes":
+        try:
+            result = sync_classes(args.course_root.resolve(), args.prune)
+        except (OSError, ValueError) as error:
+            print(json.dumps({"error": str(error)}), file=sys.stderr)
+            return 1
         print(json.dumps(result, indent=2))
         return int(bool(result["errors"]))
 

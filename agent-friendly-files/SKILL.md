@@ -85,7 +85,8 @@ that skill directory. Supply absolute source and output paths if needed.
 ```sh
 uv run --script scripts/convert_to_ai_files.py convert "<source>" --out "<output-dir>"
 uv run --script scripts/convert_to_ai_files.py init "<project-dir>" --name "<folder purpose>"
-uv run --script scripts/convert_to_ai_files.py sync "<project-dir>"
+uv run --script scripts/convert_to_ai_files.py sync "<project-dir>" [--prune]
+uv run --script scripts/convert_to_ai_files.py sync-classes "<course-root>" [--prune]
 ```
 
 Use `python scripts/convert_to_ai_files.py` with the same arguments when
@@ -96,12 +97,16 @@ and can fill uncached spreadsheet values or render PowerPoint charts.
 Tesseract is optional for image-only PDF pages. It defaults to English. Set
 `AGENT_FILES_OCR_LANGUAGE` to an installed Tesseract language code when needed.
 
-`init` creates missing folders and instruction files. `sync` hashes the sources,
-refreshes missing or changed copies, and updates `files.md` with links and source
-labels while preserving descriptions for existing links. The index lists
-current copies. Review the JSON report for skipped, orphaned, failed, and partial
-conversions. Warnings can persist on an unchanged copy. Use `--prune` only when
-removal of orphaned copies is in scope. Run one sync per folder at a time.
+`init` creates missing folders and instruction files. `sync` auto-detects
+`managed` (`Originals/`) and `root-sources` layouts, hashes the sources,
+refreshes missing or changed copies, preserves custom `files.md` descriptions
+across unchanged and moved/renamed files, and updates `files.md` with links and
+source labels. The index lists current copies. Review the JSON report for
+skipped, moved, orphaned, failed, and partial conversions. Warnings can persist
+on an unchanged copy. Use `--prune` to remove orphaned copies and empty
+subdirectories when removal is in scope. `sync-classes` discovers enrolled
+projects under `<course-root>` (via `.agent-friendly-class.json`) and syncs
+each one sequentially. Run one sync per folder at a time.
 
 ## Verify the result
 
