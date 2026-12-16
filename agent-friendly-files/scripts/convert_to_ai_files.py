@@ -920,6 +920,39 @@ def remove_empty_parents(directory: Path, stop_at: Path) -> None:
         current = current.parent
 
 
+def load_sync_state(state_path: Path) -> dict[str, dict[str, Any]]:
+    if not state_path.exists():
+        return {}
+    raw = json.loads(state_path.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        return {}
+    # Normalize legacy nested manifests: {"indexed_at": ..., "originals_root": ..., "files": {...}}
+    is_legacy = isinstance(raw.get("files"), dict) and any(
+        key in raw for key in ("indexed_at", "originals_root")
+    )
+    if is_legacy:
+        raw = raw["files"]
+    normalized: dict[str, dict[str, Any]] = {}
+    for rel, entry in raw.items():
+        if not isinstance(rel, str) or not isinstance(entry, dict):
+            continue
+        if is_legacy and not entry.get("output"):
+            continue
+        clean = dict(entry)
+        if is_legacy and clean.get("sha256") and clean.get("output"):
+            clean.setdefault("version", CONVERTER_VERSION)
+        images = clean.get("images")
+        if not isinstance(images, list):
+            clean["images"] = []
+        else:
+            clean["images"] = [img for img in images if isinstance(img, str)]
+        warnings = clean.get("warnings")
+        if not isinstance(warnings, list):
+            clean["warnings"] = []
+        normalized[rel] = clean
+    return normalized
+
+
 def sync_folder(project_dir: Path, prune: bool) -> dict[str, Any]:
     layout, source_root = resolve_sync_layout(project_dir)
     ai_files = project_dir / "AI Files"
@@ -928,9 +961,7 @@ def sync_folder(project_dir: Path, prune: bool) -> dict[str, Any]:
     ai_files.mkdir(parents=True, exist_ok=True)
 
     state_path = ai_files / ".sync-state.json"
-    state: dict[str, Any] = {}
-    if state_path.exists():
-        state = json.loads(state_path.read_text(encoding="utf-8"))
+    state = load_sync_state(state_path)
 
     summary: dict[str, Any] = {
         "layout": layout,
