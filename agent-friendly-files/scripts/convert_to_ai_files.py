@@ -852,6 +852,65 @@ def portable_path_key(path: Path) -> str:
     return unicodedata.normalize("NFC", path.as_posix()).casefold()
 
 
+def recorded_output(entry: dict[str, Any]) -> Path | None:
+    value = entry.get("output")
+    if not isinstance(value, str):
+        return None
+    parts = Path(value).parts
+    if len(parts) < 2 or parts[0] != "AI Files" or ".." in parts:
+        return None
+    return Path(*parts[1:])
+
+
+def assign_outputs(candidates: dict[str, Path], state: dict[str, dict[str, Any]], ai_files: Path) -> dict[str, Path]:
+    """Keep prior assignments, and qualify generated filenames when source formats collide."""
+    defaults = {rel: output_for(Path(rel)) for rel in candidates}
+    default_key_list = [portable_path_key(path) for path in defaults.values()]
+    default_keys = set(default_key_list)
+    duplicate_keys = {key for key, count in Counter(default_key_list).items() if count > 1}
+    assigned: dict[str, Path] = {}
+    used: set[str] = set()
+    # An orphan retains ownership until pruning, so a new mapping cannot overwrite it.
+    for rel, entry in state.items():
+        path = recorded_output(entry)
+        if path is not None and rel not in candidates:
+            used.add(portable_path_key(path))
+    for rel in candidates:
+        path = recorded_output(state.get(rel, {}))
+        if path is None:
+            continue
+        key = portable_path_key(path)
+        if key not in used:
+            assigned[rel] = path
+            used.add(key)
+    for preferred in defaults.values():
+        key = portable_path_key(preferred)
+        if key in duplicate_keys and ((ai_files / preferred).exists() or (ai_files / preferred).is_symlink()):
+            used.add(key)
+    for rel, preferred in defaults.items():
+        if rel in assigned:
+            continue
+        key = portable_path_key(preferred)
+        if key in used:
+            source = Path(rel)
+            extension = source.suffix.lower().lstrip(".")
+            preferred = preferred.with_name(f"{preferred.stem} [{extension}]{preferred.suffix}")
+            serial = 2
+            qualified = preferred
+            while (
+                portable_path_key(qualified) in used
+                or portable_path_key(qualified) in default_keys
+                or (ai_files / qualified).exists()
+                or (ai_files / qualified).is_symlink()
+            ):
+                qualified = preferred.with_name(f"{preferred.stem} {serial}{preferred.suffix}")
+                serial += 1
+            preferred = qualified
+        assigned[rel] = preferred
+        used.add(portable_path_key(preferred))
+    return assigned
+
+
 def remove_managed_images(output: Path, paths: list[str], keep: set[str]) -> None:
     directory = output.parent / f"{output.stem}_images"
     if directory.is_symlink() or not directory.is_dir():
@@ -998,16 +1057,13 @@ def sync_folder(project_dir: Path, prune: bool) -> dict[str, Any]:
         if old_hash and old_output:
             orphaned_by_hash.setdefault(old_hash, []).append((old_rel, old_output))
 
-    outputs = {rel: output_for(Path(rel)) for rel in candidates}
-    counts = Counter(portable_path_key(output) for output in outputs.values())
+    outputs = assign_outputs(candidates, state, ai_files)
+    current_keys = {portable_path_key(output) for output in outputs.values()}
     index_entries: dict[str, str] = {}
     moved_paths: dict[str, str] = {}
     for rel, src in candidates.items():
         relative_output = outputs[rel]
         output = ai_files / relative_output
-        if counts[portable_path_key(relative_output)] > 1:
-            summary["errors"].append({"file": rel, "error": f"Multiple originals map to {relative_output}. Rename one of the source files before syncing."})
-            continue
         if not output.parent.resolve().is_relative_to(ai_files) or output.is_symlink():
             summary["errors"].append({"file": rel, "error": "Output resolves through a symlink outside AI Files or is itself a symlink."})
             continue
@@ -1019,6 +1075,7 @@ def sync_folder(project_dir: Path, prune: bool) -> dict[str, Any]:
             image_dir = output.parent / f"{output.stem}_images"
             if (
                 previous.get("version") == CONVERTER_VERSION
+                and recorded_output(previous) == relative_output
                 and previous.get("sha256") == file_hash
                 and output.is_file()
                 and all((image_dir / image).is_file() for image in previous_images)
@@ -1061,9 +1118,9 @@ def sync_folder(project_dir: Path, prune: bool) -> dict[str, Any]:
         if relative_source.is_absolute() or ".." in relative_source.parts:
             summary["errors"].append({"file": rel, "error": "Invalid relative source path in sync manifest."})
             continue
-        relative_output = output_for(relative_source)
+        relative_output = recorded_output(previous) or output_for(relative_source)
         output = ai_files / relative_output
-        in_use = portable_path_key(relative_output) in counts
+        in_use = portable_path_key(relative_output) in current_keys
         summary["orphaned"].append({
             "original": rel, "ai_copy": output.relative_to(project_dir).as_posix(), "shared_with_current_source": in_use,
         })
